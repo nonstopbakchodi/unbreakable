@@ -63,12 +63,10 @@ export function isValidMode(mode) { return Object.hasOwn(MODES, mode); }
 export function isValidMap(map) { return MAPS.includes(map); }
 export function isValidWeapon(w) { return Object.hasOwn(WEAPONS, w); }
 
-const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"; // no 0/O/1/I/L confusion
+// 5-digit numeric room code, Non Stop Bakchodi style: easy to tell a friend.
 export function makeRoomCode(randomInt) {
-  let code = "";
-  for (let i = 0; i < 6; i++) code += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)];
-  return code;
+  return String(10000 + randomInt(90000)); // 10000-99999, always 5 digits
 }
 export function normalizeRoomCode(raw) {
-  return String(raw ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
+  return String(raw ?? "").replace(/[^0-9]/g, "").slice(0, 5);
 }
