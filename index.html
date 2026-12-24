@@ -179,9 +179,9 @@ html,body{touch-action:none;overscroll-behavior:none;-webkit-user-select:none;us
 <h3 style="margin-top:16px">PROFILE / LOCAL LEADERBOARD</h3><div class="statGrid" id="statGrid"></div><div id="achieve" style="font-size:12px;margin-top:8px"></div>
 <h3 style="margin-top:16px">FRIENDS / PARTY (LOCAL)</h3><div class="row"><input id="friendInput" placeholder="Friend name" maxlength="14" style="flex:1"><button id="friendBtn" type="button">ADD</button></div><div id="friendList" style="font-size:12px;margin-top:6px"></div>
 <h3 style="margin-top:16px">ONLINE ROOM (REAL SERVER)</h3>
-<label>SERVER WS URL</label><input id="wsUrl" value="ws://localhost:8080" style="width:100%">
+<label>SERVER WS URL</label><input id="wsUrl" value="wss://unbreakable-server.onrender.com" style="width:100%">
 <div class="row" style="margin-top:8px"><button id="onlineCreate" type="button">CREATE ONLINE</button><input id="joinCode" placeholder="CODE" maxlength="6" style="width:90px"><button id="onlineJoin" type="button">JOIN</button><button id="onlineStart" type="button">START ONLINE</button></div>
-<div id="onlineMsg" style="font-size:12px;margin-top:6px">Offline practice bots are labelled BOT. Online needs the included Node server running (see README) — no fake players.</div>
+<div id="onlineMsg" style="font-size:12px;margin-top:6px">CREATE ONLINE karke code dost ko do, dost code daalke JOIN kare. Server so raha ho to pehli baar ~1 min lagega. Bots practice wale hain (BOT likha aayega) — no fake players.</div>
 <h3 style="margin-top:16px">SETTINGS</h3>
 <label>MOUSE / TOUCH SENSITIVITY</label><input type="range" id="sens" min="30" max="220" value="100">
 <label>FIELD OF VIEW</label><input type="range" id="fov" min="65" max="105" value="82">
@@ -634,8 +634,8 @@ bindBtn('btnSprint',()=>{touchSprint=!touchSprint;$('btnSprint').classList.toggl
 }
 function rebuildArena(){const old=renderer;buildArena();if(old){old.domElement.remove();old.dispose&&old.dispose()}layoutStage()}
 function onlineMsg(t){$('onlineMsg').textContent=t}
-function onlineConnect(action){try{if(online.ws)online.ws.close();const ws=new WebSocket($('wsUrl').value.trim());online.ws=ws;onlineMsg('Connecting…');
-ws.onopen=()=>{ws.send(JSON.stringify({type:'hello',protocol:1,name:player.name}));
+function onlineConnect(action,retry){try{if(online.ws)online.ws.close();const url=$('wsUrl').value.trim();const ws=new WebSocket(url);online.ws=ws;onlineMsg(retry?'Server jag gaya, fir connect ho raha hai…':'Connecting… (server so raha ho to ~1 min)');let opened=false;
+ws.onopen=()=>{opened=true;ws.send(JSON.stringify({type:'hello',protocol:1,name:player.name}));
 const modeMap={1:'duel',2:'duo',3:'trio',4:'squad',5:'comp',6:'tdm'};
 if(action==='create')ws.send(JSON.stringify({type:'create',mode:mode==='ffa'?'ffa':(modeMap[teamSize]||'squad'),map:'iron-district'}));
 else ws.send(JSON.stringify({type:'join',code:$('joinCode').value.trim().toUpperCase()}));};
@@ -647,8 +647,12 @@ if(m.state==='playing'&&!online.playing){online.playing=true;startMatch()}}
 if(m.type==='snapshot')onlineSnapshot(m);
 if(m.type==='event'&&m.kind==='chat')feed(m.name+': '+m.text,'#9beaff');
 if(m.type==='event'&&m.kind==='match-start'&&!online.playing){online.playing=true;startMatch()}};
-ws.onerror=()=>onlineMsg('Cannot connect. Start server: cd server && node server.mjs (then use ws://localhost:8080).');
-ws.onclose=()=>{online.playing=false;onlineMsg('Online disconnected. Practice bots still work offline.')}}catch(e){onlineMsg('Bad server URL.')}} 
+ws.onerror=()=>{};
+ws.onclose=()=>{const was=online.playing;online.playing=false;
+if(!opened&&!retry){onlineMsg('Server jag raha hai, 20 sec ruko…');const wake=url.replace(/^wss:/,'https:').replace(/^ws:/,'http:');
+fetch(wake+'/health').catch(()=>{});setTimeout(()=>onlineConnect(action,true),20000);return}
+if(!opened){onlineMsg('Server nahi mila. Thodi der baad fir CREATE/JOIN dabao.');return}
+onlineMsg('Online disconnected. Practice bots still work offline.')}}catch(e){onlineMsg('Bad server URL.')}} 
 function onlineChat(text){if(online.ws&&online.ws.readyState===1)online.ws.send(JSON.stringify({type:'chat',text}))}
 function onlineTick(){if(!online.playing||!online.ws||online.ws.readyState!==1)return;const now=performance.now();if(now-online.lastSend<66)return;online.lastSend=now;
 online.ws.send(JSON.stringify({type:'input',seq:++online.seq,pos:{x:player.pos.x,y:player.pos.y,z:player.pos.z},yaw:player.yaw,pitch:player.pitch,weapon:['vortex','phantom','nova'][wi]}))}

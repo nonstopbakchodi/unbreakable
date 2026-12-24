@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: unbreakable-server
+    runtime: node
+    plan: free
+    region: singapore
+    rootDir: server
+    buildCommand: echo "no build needed - zero dependencies"
+    startCommand: node server.mjs
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
