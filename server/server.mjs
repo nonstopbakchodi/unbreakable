@@ -50,8 +50,10 @@ export class GameServer {
       scoreLimit: clamp(Math.floor(opts.scoreLimit) || spec.defaultScoreLimit, 1, 200),
       durationSec: clamp(Math.floor(opts.durationSec) || spec.defaultDurationSec, 30, 1800),
       hostId: host.id,
-      botsEnabled: false, // host must explicitly ADD BOT; never auto-fill
-      state: "lobby", // lobby | playing | ended
+      botsEnabled: false,
+      countdownSec: clamp(Math.floor(opts.countdownSec ?? 3), 0, 5),
+      matchId: 0, startsAt: 0,
+      state: "lobby",
       players: new Map(), // playerId -> player (includes disconnected-in-grace)
       teamScore: [0, 0],
       endsAt: 0,
@@ -80,7 +82,7 @@ export class GameServer {
       weapon: "vortex", ammo: WEAPONS.vortex.mag,
       lastShotAt: 0, lastInputAt: now(), lastSeq: -1, deadUntil: 0,
       reconnectToken: crypto.randomBytes(18).toString("base64url"),
-      disconnectedAt: 0,
+      disconnectedAt: 0, startedAckMatchId: 0, lastStartResendAt: 0,
     };
     room.players.set(player.id, player);
     client.roomCode = room.code;
@@ -211,7 +213,7 @@ export class GameServer {
       hp: 100, kills: 0, deaths: 0, score: 0,
       weapon: "vortex", ammo: WEAPONS.vortex.mag,
       lastShotAt: 0, lastInputAt: now(), lastSeq: -1, deadUntil: 0,
-      reconnectToken: "", disconnectedAt: 0, botShootAt: 0, botStrafe: 1, botThinkAt: 0,
+      reconnectToken: "", disconnectedAt: 0, startedAckMatchId: 0, lastStartResendAt: 0, botShootAt: 0, botStrafe: 1, botThinkAt: 0,
     };
     room.players.set(bot.id, bot);
     room.botsEnabled = true;
@@ -250,7 +252,9 @@ export class GameServer {
     if (room.state === "playing") return { error: "Match already running." };
     this.#resetMatch(room);
     room.state = "playing";
-    room.endsAt = now() + room.durationSec * 1000;
+    room.matchId++;
+    room.startsAt = now() + room.countdownSec * 1000;
+    room.endsAt = room.startsAt + room.durationSec * 1000;
     if (room.tickTimer) clearInterval(room.tickTimer);
     room.tickTimer = setInterval(() => this.#tick(room), 1000 / LIMITS.snapshotHz);
     room.tickTimer.unref?.();
@@ -258,14 +262,17 @@ export class GameServer {
     // snapshots also carry state:"playing" — a guest that misses one
     // message still starts from the next. All three are idempotent client-side.
     this.broadcastRoom(room);
-    this.broadcast(room, {
-      type: "event", kind: "match-start", endsAt: room.endsAt,
-      mode: room.mode, scoreLimit: room.scoreLimit, durationSec: room.durationSec,
-      players: [...room.players.values()].map((p) => this.publicPlayer(p)),
-    });
+    this.broadcast(room, this.matchStart(room));
     return { room };
   }
 
+  matchStart(room) {
+    return { type: "event", kind: "match-start", matchId: room.matchId,
+      startsAt: room.startsAt, endsAt: room.endsAt, serverTime: now(),
+      mode: room.mode, map: room.map, code: room.code, hostId: room.hostId,
+      scoreLimit: room.scoreLimit, durationSec: room.durationSec,
+      players: [...room.players.values()].map((p) => this.publicPlayer(p)) };
+  }
   #resetMatch(room) {
     room.teamScore = [0, 0];
     const sideIdx = [0, 0];
@@ -280,6 +287,7 @@ export class GameServer {
       p.pos = { x: spawn[0], y: 0, z: spawn[1] };
       p.hp = p.spectator ? 0 : 100;
       p.kills = 0; p.deaths = 0; p.score = 0; p.deadUntil = 0;
+      p.lastSeq = -1; p.lastInputAt = now(); p.startedAckMatchId = 0; p.lastStartResendAt = 0;
       p.weapon = "vortex"; p.ammo = WEAPONS.vortex.mag;
     }
   }
@@ -288,9 +296,12 @@ export class GameServer {
     const t = now();
     for (const p of room.players.values()) {
       if (p.deadUntil && t >= p.deadUntil && room.state === "playing") {
-        const spawn = SPAWNS[crypto.randomInt(SPAWNS.length)];
+        const spots = MODES[room.mode].teams === 2
+          ? (p.team === 1 ? [[-30,-36],[-10,-38],[10,-38],[30,-36]] : [[-30,36],[-10,38],[10,38],[30,36]]) : SPAWNS;
+        const spawn = spots[crypto.randomInt(spots.length)];
         p.pos = { x: spawn[0], y: 0, z: spawn[1] };
         p.hp = 100; p.deadUntil = 0; p.ammo = WEAPONS[p.weapon].mag;
+        p.lastSeq = -1; p.lastInputAt = t;
         this.broadcast(room, { type: "event", kind: "respawn", playerId: p.id });
       }
       if (!p.connected && p.disconnectedAt && t - p.disconnectedAt > LIMITS.reconnectGraceMs)
@@ -301,7 +312,17 @@ export class GameServer {
       this.#closeRoom(room);
       return;
     }
-    if (room.state === "playing") this.#tickBots(room, t);
+    if (room.state === "playing") {
+      for (const client of this.clients) {
+        const p = client.player;
+        if (client.roomCode !== room.code || !p || p.isBot || p.spectator) continue;
+        if (p.startedAckMatchId === room.matchId) continue;
+        if (t - p.lastStartResendAt < 1000) continue;
+        p.lastStartResendAt = t;
+        client.send(this.matchStart(room));
+      }
+      if (t >= room.startsAt) this.#tickBots(room, t);
+    }
     this.broadcast(room, this.snapshot(room));
   }
 
@@ -392,6 +413,7 @@ export class GameServer {
     if (!Number.isFinite(seq) || seq <= p.lastSeq) return; // drop stale/replayed input
     p.lastSeq = seq;
     const t = now();
+    if (t < room.startsAt) { p.lastInputAt = t; p.yaw = Number(msg.yaw) || p.yaw; return; }
     const dt = clamp((t - p.lastInputAt) / 1000, 0, 0.25);
     p.lastInputAt = t;
     const target = msg.pos ?? {};
@@ -421,6 +443,7 @@ export class GameServer {
     const room = this.rooms.get(client.roomCode);
     const shooter = client.player;
     if (!room || !shooter || shooter.spectator || room.state !== "playing" || shooter.hp <= 0) return;
+    if (now() < room.startsAt) return;
     const weapon = isValidWeapon(msg.weapon) ? msg.weapon : shooter.weapon;
     const spec = WEAPONS[weapon];
     const t = now();
@@ -429,7 +452,8 @@ export class GameServer {
     shooter.lastShotAt = t;
     shooter.weapon = weapon;
     if (Number.isFinite(spec.mag)) shooter.ammo--;
-    this.broadcast(room, { type: "event", kind: "shot", playerId: shooter.id, weapon });
+    this.broadcast(room, { type: "event", kind: "shot", playerId: shooter.id, weapon,
+      pos: { ...shooter.pos }, yaw: shooter.yaw, pitch: shooter.pitch, targetId: Number(msg.targetId) || null });
 
     const target = room.players.get(Number(msg.targetId));
     if (!target || target.id === shooter.id || target.spectator || target.hp <= 0) return;
@@ -461,6 +485,7 @@ export class GameServer {
       isPrivate: room.isPrivate, maxPlayers: room.maxPlayers,
       scoreLimit: room.scoreLimit, durationSec: room.durationSec,
       hostId: room.hostId, state: room.state, endsAt: room.endsAt,
+      matchId: room.matchId, startsAt: room.startsAt, serverTime: now(),
       botsEnabled: !!room.botsEnabled,
       botCount: [...room.players.values()].filter((p) => p.isBot).length,
       teamScore: room.teamScore,
@@ -475,7 +500,9 @@ export class GameServer {
   snapshot(room) {
     return {
       type: "snapshot", code: room.code, state: room.state,
-      serverTime: now(), endsAt: room.endsAt, teamScore: room.teamScore,
+      serverTime: now(), matchId: room.matchId, startsAt: room.startsAt,
+      endsAt: room.endsAt, teamScore: room.teamScore,
+      mode: room.mode, map: room.map, hostId: room.hostId, scoreLimit: room.scoreLimit,
       players: [...room.players.values()].map((p) => this.publicPlayer(p)),
     };
   }
@@ -497,7 +524,7 @@ export function handleMessage(game, client, msg) {
   switch (msg.type) {
     case "hello": {
       if (msg.protocol !== undefined && msg.protocol !== PROTOCOL_VERSION)
-        return sendError(`Protocol mismatch: server v${PROTOCOL_VERSION}. Update the game.`);
+        return sendError("Game purana hai bhai - page refresh karo, dono ko naya version chahiye.");
       client.name = sanitizeName(msg.name);
       client.send({ type: "welcome", playerId: client.id, protocol: PROTOCOL_VERSION, version: GAME_VERSION });
       return;
@@ -539,6 +566,7 @@ export function handleMessage(game, client, msg) {
     case "team": {
       const room = game.rooms.get(client.roomCode);
       if (!room || !client.player || client.player.spectator) return sendError("Not in a room.");
+      if (room.hostId !== client.id) return sendError("Only the host can change teams.");
       if (room.state === "playing") return sendError("Cannot switch team during a match.");
       const spec = MODES[room.mode];
       if (spec.teams !== 2) return sendError("This mode has no teams.");
@@ -597,7 +625,11 @@ export function handleMessage(game, client, msg) {
       }
       return;
     }
-    case "started-ack": return; // guest confirms it entered the match; no-op
+    case "started-ack": {
+      const room = game.rooms.get(client.roomCode);
+      if (room && client.player) client.player.startedAckMatchId = room.matchId;
+      return;
+    }
     case "start": case "rematch": {
       const res = game.startMatch(client);
       if (res.error) return sendError(res.error);
