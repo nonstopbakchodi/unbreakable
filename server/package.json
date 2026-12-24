@@ -1,0 +1,1 @@
+{"description":"UNBREAKABLE authoritative multiplayer + voice-signaling server. A HANI STUDIOS GAME.","engines":{"node":">=20"},"name":"unbreakable-server","private":true,"scripts":{"start":"node server.mjs","test":"node --test ../tests/server.test.mjs"},"type":"module","version":"0.1.0"}
