@@ -4,8 +4,8 @@
 // Bump PROTOCOL_VERSION whenever a message shape changes incompatibly;
 // the server rejects mismatched clients instead of desyncing silently.
 
-export const PROTOCOL_VERSION = 1;
-export const GAME_VERSION = "0.1.0-phase3";
+export const PROTOCOL_VERSION = 2;
+export const GAME_VERSION = "2.1.0-same-match";
 
 export const MODES = Object.freeze({
   duel:  { label: "1v1 Duel",          teams: 2, teamSize: 1, maxPlayers: 2,  defaultScoreLimit: 7,  defaultDurationSec: 300 },
