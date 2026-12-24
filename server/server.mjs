@@ -34,6 +34,7 @@ export class GameServer {
     this.rooms = new Map();   // code -> room
     this.clients = new Set(); // connection objects
     this.nextPlayerId = 1;
+    this.nextBotId = -1;
   }
 
   createRoom(host, opts = {}) {
@@ -49,6 +50,7 @@ export class GameServer {
       scoreLimit: clamp(Math.floor(opts.scoreLimit) || spec.defaultScoreLimit, 1, 200),
       durationSec: clamp(Math.floor(opts.durationSec) || spec.defaultDurationSec, 30, 1800),
       hostId: host.id,
+      botsEnabled: false, // host must explicitly ADD BOT; never auto-fill
       state: "lobby", // lobby | playing | ended
       players: new Map(), // playerId -> player (includes disconnected-in-grace)
       teamScore: [0, 0],
@@ -71,7 +73,7 @@ export class GameServer {
     }
     const spawn = SPAWNS[(room.players.size) % SPAWNS.length];
     const player = {
-      id: client.id, name: client.name, team, spectator: false,
+      id: client.id, name: client.name, team, spectator: false, isBot: false,
       ready: false, connected: true,
       pos: { x: spawn[0], y: 0, z: spawn[1] }, yaw: 0, pitch: 0,
       hp: 100, kills: 0, deaths: 0, score: 0,
@@ -89,13 +91,13 @@ export class GameServer {
   joinRoom(client, rawCode, { spectate = false } = {}) {
     const room = this.rooms.get(normalizeRoomCode(rawCode));
     if (!room) return { error: "Room not found. Check the code." };
-    const active = [...room.players.values()].filter((p) => !p.spectator).length;
+    const active = [...room.players.values()].filter((p) => !p.spectator && !p.isBot).length;
     if (!spectate && active >= room.maxPlayers) return { error: "Room is full." };
     if (!spectate && room.state === "playing" && MODES[room.mode].teams === 2) {
       // Late join into a team match is allowed only if a team slot is free.
       const spec = MODES[room.mode];
       const counts = [0, 0];
-      for (const p of room.players.values()) if (!p.spectator) counts[p.team]++;
+      for (const p of room.players.values()) if (!p.spectator && !p.isBot) counts[p.team]++;
       if (counts[0] >= spec.teamSize && counts[1] >= spec.teamSize)
         return { error: "Match is full. You can spectate instead." };
     }
@@ -109,7 +111,7 @@ export class GameServer {
     const wanted = isValidMode(mode) ? mode : "squad";
     for (const room of this.rooms.values()) {
       if (room.isPrivate || room.mode !== wanted || room.state !== "lobby") continue;
-      const active = [...room.players.values()].filter((p) => !p.spectator).length;
+      const active = [...room.players.values()].filter((p) => !p.spectator && !p.isBot).length;
       if (active < room.maxPlayers) return this.joinRoom(client, room.code);
     }
     const room = this.createRoom(client, { mode: wanted, isPrivate: false });
@@ -130,11 +132,11 @@ export class GameServer {
       room.players.delete(player.id);
     }
     if (room.hostId === player.id) {
-      const next = [...room.players.values()].find((p) => p.connected && !p.spectator);
+      const next = [...room.players.values()].find((p) => p.connected && !p.spectator && !p.isBot);
       if (next) room.hostId = next.id;
     }
     room.lastActivityAt = now();
-    if ([...room.players.values()].every((p) => !p.connected)) this.#closeRoom(room);
+    if ([...room.players.values()].every((p) => p.isBot || !p.connected)) this.#closeRoom(room);
     else this.broadcastRoom(room);
   }
 
@@ -166,12 +168,85 @@ export class GameServer {
     return { room, player };
   }
 
+
+  // Host-only lobby control: move ANY fighter (friend or bot) to Alpha/Omega.
+  // Team-size cap is intentionally not applied here: the host may put a friend
+  // on his own team (co-op vs bots) or opposite (versus), Non Stop style.
+  assignTeam(client, playerId, team) {
+    const room = this.rooms.get(client.roomCode);
+    if (!room) return { error: "Not in a room." };
+    if (room.hostId !== client.id) return { error: "Only the host can change teams." };
+    if (room.state === "playing") return { error: "Cannot switch team during a match." };
+    if (MODES[room.mode].teams !== 2) return { error: "This mode has no teams." };
+    const target = room.players.get(Number(playerId));
+    if (!target || target.spectator) return { error: "Player not found." };
+    target.team = team === 1 ? 1 : 0;
+    room.lastActivityAt = now();
+    this.broadcastRoom(room);
+    return { room };
+  }
+
+  addBot(client, team) {
+    const room = this.rooms.get(client.roomCode);
+    if (!room) return { error: "Not in a room." };
+    if (room.hostId !== client.id) return { error: "Only the host can add bots." };
+    if (room.state === "playing") return { error: "Bots can only be added in the lobby." };
+    const bots = [...room.players.values()].filter((p) => p.isBot);
+    if (bots.length >= 10) return { error: "Bot limit reached (10)." };
+    let botTeam = team === 0 || team === 1 ? team : null;
+    if (botTeam === null) {
+      const counts = [0, 0];
+      for (const p of room.players.values()) if (!p.spectator) counts[p.team]++;
+      botTeam = counts[0] <= counts[1] ? 0 : 1; // smaller team gets the bot
+    }
+    if (MODES[room.mode].teams !== 2) botTeam = 0;
+    const names = ["RAVEN","BLAZE","FROST","NOVA","VIPER","SHADOW","PHOENIX","TITAN","ECHO","ONYX"];
+    const used = new Set([...room.players.values()].map((p) => p.name));
+    const name = "BOT " + (names.find((n) => !used.has("BOT " + n)) || ("X" + bots.length));
+    const spawn = SPAWNS[room.players.size % SPAWNS.length];
+    const bot = {
+      id: this.nextBotId--, name, team: botTeam, spectator: false, isBot: true,
+      ready: true, connected: true,
+      pos: { x: spawn[0], y: 0, z: spawn[1] }, yaw: 0, pitch: 0,
+      hp: 100, kills: 0, deaths: 0, score: 0,
+      weapon: "vortex", ammo: WEAPONS.vortex.mag,
+      lastShotAt: 0, lastInputAt: now(), lastSeq: -1, deadUntil: 0,
+      reconnectToken: "", disconnectedAt: 0, botShootAt: 0, botStrafe: 1, botThinkAt: 0,
+    };
+    room.players.set(bot.id, bot);
+    room.botsEnabled = true;
+    room.lastActivityAt = now();
+    this.broadcastRoom(room);
+    return { room, bot };
+  }
+
+  removeBot(client, playerId) {
+    const room = this.rooms.get(client.roomCode);
+    if (!room) return { error: "Not in a room." };
+    if (room.hostId !== client.id) return { error: "Only the host can remove bots." };
+    if (room.state === "playing") return { error: "Bots can only be removed in the lobby." };
+    let bot = playerId !== undefined ? room.players.get(Number(playerId)) : null;
+    if (!bot || !bot.isBot) bot = [...room.players.values()].reverse().find((p) => p.isBot);
+    if (!bot) return { error: "No bots in the room." };
+    room.players.delete(bot.id);
+    room.botsEnabled = [...room.players.values()].some((p) => p.isBot);
+    room.lastActivityAt = now();
+    this.broadcastRoom(room);
+    return { room };
+  }
+
   startMatch(client) {
     const room = this.rooms.get(client.roomCode);
     if (!room) return { error: "Not in a room." };
     if (room.hostId !== client.id) return { error: "Only the host can start the match." };
     const fighters = [...room.players.values()].filter((p) => !p.spectator && p.connected);
-    if (fighters.length < 2) return { error: "Need at least 2 players to start. Practice bots are offline-only." };
+    if (fighters.length < 2) return { error: "Dost ko join karwao ya ADD BOT dabao, fir START hoga." };
+    if (MODES[room.mode].teams === 2) {
+      const counts = [0, 0];
+      for (const p of fighters) counts[p.team]++;
+      if (!counts[0] || !counts[1])
+        return { error: "Dono team me koi hona chahiye. Dost ko dusri team me karo ya ADD BOT dabao." };
+    }
     if (room.state === "playing") return { error: "Match already running." };
     this.#resetMatch(room);
     room.state = "playing";
@@ -179,16 +254,29 @@ export class GameServer {
     if (room.tickTimer) clearInterval(room.tickTimer);
     room.tickTimer = setInterval(() => this.#tick(room), 1000 / LIMITS.snapshotHz);
     room.tickTimer.unref?.();
+    // Room state first (state:"playing"), then match-start, then 20Hz
+    // snapshots also carry state:"playing" — a guest that misses one
+    // message still starts from the next. All three are idempotent client-side.
     this.broadcastRoom(room);
-    this.broadcast(room, { type: "event", kind: "match-start", endsAt: room.endsAt });
+    this.broadcast(room, {
+      type: "event", kind: "match-start", endsAt: room.endsAt,
+      mode: room.mode, scoreLimit: room.scoreLimit, durationSec: room.durationSec,
+      players: [...room.players.values()].map((p) => this.publicPlayer(p)),
+    });
     return { room };
   }
 
   #resetMatch(room) {
     room.teamScore = [0, 0];
-    let i = 0;
+    const sideIdx = [0, 0];
     for (const p of room.players.values()) {
-      const spawn = SPAWNS[i++ % SPAWNS.length];
+      // Alpha spawns south, Omega north, spread out — no stacked spawns.
+      const spots = p.team === 1
+        ? [[-30,-36],[-10,-38],[10,-38],[30,-36],[-20,-28],[20,-28]]
+        : [[-30,36],[-10,38],[10,38],[30,36],[-20,28],[20,28]];
+      const spawn = MODES[room.mode].teams === 2
+        ? spots[sideIdx[p.team]++ % spots.length]
+        : SPAWNS[(sideIdx[0]++) % SPAWNS.length];
       p.pos = { x: spawn[0], y: 0, z: spawn[1] };
       p.hp = p.spectator ? 0 : 100;
       p.kills = 0; p.deaths = 0; p.score = 0; p.deadUntil = 0;
@@ -213,7 +301,66 @@ export class GameServer {
       this.#closeRoom(room);
       return;
     }
+    if (room.state === "playing") this.#tickBots(room, t);
     this.broadcast(room, this.snapshot(room));
+  }
+
+
+  #tickBots(room, t) {
+    const dt = 1 / LIMITS.snapshotHz;
+    for (const bot of room.players.values()) {
+      if (!bot.isBot || bot.spectator || bot.hp <= 0) continue;
+      const enemies = [...room.players.values()].filter((p) =>
+        p.id !== bot.id && !p.spectator && p.hp > 0 && p.connected &&
+        (MODES[room.mode].teams !== 2 || p.team !== bot.team));
+      if (!enemies.length) continue;
+      enemies.sort((a, b) =>
+        Math.hypot(a.pos.x - bot.pos.x, a.pos.z - bot.pos.z) -
+        Math.hypot(b.pos.x - bot.pos.x, b.pos.z - bot.pos.z));
+      const target = enemies[0];
+      const dx = target.pos.x - bot.pos.x, dz = target.pos.z - bot.pos.z;
+      const dist = Math.hypot(dx, dz) || 1;
+      bot.yaw = Math.atan2(-dx, -dz);
+      if (t >= bot.botThinkAt) { bot.botThinkAt = t + 700 + Math.random() * 900; if (Math.random() < .4) bot.botStrafe *= -1; }
+      let mx = 0, mz = 0;
+      if (dist > 14) { mx += dx / dist; mz += dz / dist; }
+      else if (dist < 7) { mx -= dx / dist * .7; mz -= dz / dist * .7; }
+      mx += (-dz / dist) * bot.botStrafe * .55;
+      mz += (dx / dist) * bot.botStrafe * .55;
+      const ml = Math.hypot(mx, mz) || 1, speed = 4.6;
+      bot.pos.x = clamp(bot.pos.x + mx / ml * speed * dt, -44, 44);
+      bot.pos.z = clamp(bot.pos.z + mz / ml * speed * dt, -44, 44);
+      if (dist < 42 && t >= bot.botShootAt) {
+        bot.botShootAt = t + 750 + Math.random() * 650;
+        this.broadcast(room, { type: "event", kind: "shot", playerId: bot.id, weapon: "vortex" });
+        const hitChance = clamp(.58 - dist * .01, .12, .5);
+        if (Math.random() < hitChance)
+          this.#damage(room, bot, target, 6 + Math.floor(Math.random() * 7));
+      }
+    }
+  }
+
+  #damage(room, shooter, target, amount) {
+    if (room.state !== "playing" || target.hp <= 0) return;
+    target.hp -= amount;
+    if (target.hp > 0) {
+      this.broadcast(room, { type: "event", kind: "hit", shooterId: shooter.id, targetId: target.id, hp: target.hp });
+      return;
+    }
+    target.hp = 0;
+    target.deaths++;
+    target.deadUntil = now() + LIMITS.respawnMs;
+    shooter.kills++;
+    shooter.score++;
+    if (MODES[room.mode].teams === 2) room.teamScore[shooter.team]++;
+    this.broadcast(room, {
+      type: "event", kind: "kill", shooterId: shooter.id, targetId: target.id,
+      shooterName: shooter.name, targetName: target.name, teamScore: room.teamScore,
+    });
+    const reached = MODES[room.mode].teams === 2
+      ? Math.max(...room.teamScore) >= room.scoreLimit
+      : shooter.score >= room.scoreLimit;
+    if (reached) this.#endMatch(room, "score-limit");
   }
 
   #endMatch(room, reason) {
@@ -221,12 +368,18 @@ export class GameServer {
     room.state = "ended";
     if (room.tickTimer) { clearInterval(room.tickTimer); room.tickTimer = null; }
     for (const p of room.players.values()) p.ready = false;
+    const standings = [...room.players.values()].filter((p) => !p.spectator)
+      .map((p) => ({ id: p.id, name: p.name, team: p.team, isBot: !!p.isBot, kills: p.kills, deaths: p.deaths, score: p.score }))
+      .sort((a, b) => b.score - a.score || b.kills - a.kills || a.deaths - b.deaths);
+    const winningTeam = MODES[room.mode].teams === 2
+      ? (room.teamScore[0] === room.teamScore[1] ? -1 : room.teamScore[0] > room.teamScore[1] ? 0 : 1)
+      : -1;
+    const winner = winningTeam >= 0
+      ? standings.filter((p) => p.team === winningTeam)[0] || standings[0]
+      : standings[0];
     this.broadcast(room, {
       type: "event", kind: "match-end", reason,
-      teamScore: room.teamScore,
-      standings: [...room.players.values()].filter((p) => !p.spectator)
-        .map((p) => ({ id: p.id, name: p.name, team: p.team, kills: p.kills, deaths: p.deaths, score: p.score }))
-        .sort((a, b) => b.score - a.score || b.kills - a.kills),
+      teamScore: room.teamScore, winningTeam, winner, standings,
     });
     this.broadcastRoom(room);
   }
@@ -290,30 +443,12 @@ export class GameServer {
     // gap documented in docs/MULTIPLAYER.md — do not claim full anti-cheat.
     const pellets = spec.pellets ?? 1;
     const hitPellets = pellets === 1 ? 1 : clamp(Math.floor(Number(msg.pelletsHit) || 1), 1, pellets);
-    target.hp -= spec.damage * hitPellets;
-    if (target.hp > 0) {
-      this.broadcast(room, { type: "event", kind: "hit", shooterId: shooter.id, targetId: target.id, hp: target.hp });
-      return;
-    }
-    target.hp = 0;
-    target.deaths++;
-    target.deadUntil = t + LIMITS.respawnMs;
-    shooter.kills++;
-    shooter.score++;
-    if (specMode.teams === 2) room.teamScore[shooter.team]++;
-    this.broadcast(room, {
-      type: "event", kind: "kill", shooterId: shooter.id, targetId: target.id,
-      teamScore: room.teamScore,
-    });
-    const reached = specMode.teams === 2
-      ? Math.max(...room.teamScore) >= room.scoreLimit
-      : shooter.score >= room.scoreLimit;
-    if (reached) this.#endMatch(room, "score-limit");
+    this.#damage(room, shooter, target, spec.damage * hitPellets);
   }
 
   publicPlayer(p) {
     return {
-      id: p.id, name: p.name, team: p.team, spectator: p.spectator,
+      id: p.id, name: p.name, team: p.team, spectator: p.spectator, isBot: !!p.isBot,
       ready: p.ready, connected: p.connected,
       pos: p.pos, yaw: p.yaw, pitch: p.pitch, hp: p.hp,
       kills: p.kills, deaths: p.deaths, score: p.score, weapon: p.weapon,
@@ -326,6 +461,8 @@ export class GameServer {
       isPrivate: room.isPrivate, maxPlayers: room.maxPlayers,
       scoreLimit: room.scoreLimit, durationSec: room.durationSec,
       hostId: room.hostId, state: room.state, endsAt: room.endsAt,
+      botsEnabled: !!room.botsEnabled,
+      botCount: [...room.players.values()].filter((p) => p.isBot).length,
       teamScore: room.teamScore,
       players: [...room.players.values()].map((p) => this.publicPlayer(p)),
       // The reconnect token is sent ONLY to its owner, never broadcast.
@@ -417,12 +554,50 @@ export function handleMessage(game, client, msg) {
       if (!room) return sendError("Not in a room.");
       if (room.hostId !== client.id) return sendError("Only the host can change settings.");
       if (room.state === "playing") return sendError("Settings are locked during a match.");
+      if (isValidMode(msg.mode) && msg.mode !== room.mode) {
+        room.mode = msg.mode;
+        const spec = MODES[room.mode];
+        room.maxPlayers = spec.maxPlayers;
+        room.scoreLimit = spec.defaultScoreLimit;
+        room.durationSec = spec.defaultDurationSec;
+      }
       if (isValidMap(msg.map)) room.map = msg.map;
       if (msg.scoreLimit) room.scoreLimit = clamp(Math.floor(msg.scoreLimit), 1, 200);
       if (msg.durationSec) room.durationSec = clamp(Math.floor(msg.durationSec), 30, 1800);
       game.broadcastRoom(room);
       return;
     }
+    case "assign-team": {
+      const res = game.assignTeam(client, msg.playerId, msg.team);
+      if (res.error) return sendError(res.error);
+      return;
+    }
+    case "add-bot": {
+      const res = game.addBot(client, msg.team);
+      if (res.error) return sendError(res.error);
+      return;
+    }
+    case "remove-bot": {
+      const res = game.removeBot(client, msg.playerId);
+      if (res.error) return sendError(res.error);
+      return;
+    }
+    case "bots": { // toggle: {enabled:true,count:2} adds, {enabled:false} removes all
+      const room = game.rooms.get(client.roomCode);
+      if (!room) return sendError("Not in a room.");
+      if (room.hostId !== client.id) return sendError("Only the host can change bots.");
+      if (msg.enabled) {
+        const want = clamp(Math.floor(msg.count) || 1, 1, 10);
+        let have = [...room.players.values()].filter((p) => p.isBot).length;
+        while (have < want) { const r = game.addBot(client); if (r.error) return sendError(r.error); have++; }
+      } else {
+        while ([...room.players.values()].some((p) => p.isBot)) {
+          const r = game.removeBot(client); if (r.error) return sendError(r.error);
+        }
+      }
+      return;
+    }
+    case "started-ack": return; // guest confirms it entered the match; no-op
     case "start": case "rematch": {
       const res = game.startMatch(client);
       if (res.error) return sendError(res.error);

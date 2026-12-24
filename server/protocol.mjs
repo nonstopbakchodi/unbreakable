@@ -47,6 +47,7 @@ export const LIMITS = Object.freeze({
 export const CLIENT_MESSAGES = Object.freeze([
   "hello", "create", "join", "quickplay", "ready", "team", "settings",
   "start", "rematch", "input", "shoot", "reload", "chat", "ping-marker",
+  "assign-team", "add-bot", "remove-bot", "bots", "started-ack",
   "voice-signal", "leave", "reconnect", "spectate",
 ]);
 
