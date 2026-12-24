@@ -563,7 +563,7 @@ export function createHttpServer(game = new GameServer()) {
 
     const client = {
       id: game.nextPlayerId++, name: "PLAYER", roomCode: null, player: null,
-      msgWindowStart: now(), msgCount: 0, alive: true,
+      msgWindowStart: now(), msgCount: 0, alive: true, socket,
       send(msg) {
         if (socket.destroyed) return;
         try { socket.write(encodeFrame(JSON.stringify(msg))); } catch { /* socket closing */ }
@@ -587,6 +587,7 @@ export function createHttpServer(game = new GameServer()) {
       },
       (opcode, data) => {
         if (opcode === 0x9) { try { socket.write(encodeFrame(data, 0xa)); } catch {} }
+        if (opcode === 0xa) client.alive = true;
         if (opcode === 0x8) socket.end();
       },
     );
@@ -602,6 +603,19 @@ export function createHttpServer(game = new GameServer()) {
     socket.on("close", cleanup);
     socket.on("error", cleanup);
   });
+  // Railway free services sleep after 5-10 min without OUTBOUND traffic.
+  // A 25s protocol ping keeps an occupied lobby/match awake (and drops dead
+  // sockets); with zero clients nothing is sent, so an empty server sleeps
+  // and does not burn the free monthly credit.
+  const heartbeat = setInterval(() => {
+    for (const client of [...game.clients]) {
+      if (!client.alive) { client.socket.destroy(); continue; }
+      client.alive = false;
+      try { client.socket.write(encodeFrame(Buffer.alloc(0), 0x9)); } catch { client.socket.destroy(); }
+    }
+  }, 25000);
+  heartbeat.unref?.();
+  server.on("close", () => clearInterval(heartbeat));
   return { server, game };
 }
 
